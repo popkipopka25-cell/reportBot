@@ -1,4 +1,4 @@
-import os, re, html, time, hashlib, secrets
+import os, re, html, time, hashlib, secrets, traceback
 from contextlib import asynccontextmanager
 import asyncpg, httpx
 from fastapi import FastAPI, Request, Form
@@ -29,7 +29,9 @@ def hp(pw, salt): return hashlib.scrypt(pw.encode(), salt=salt.encode(), n=2**14
 
 async def tg(method, **kw):
     async with httpx.AsyncClient(timeout=15) as c:
-        return (await c.post(f"https://api.telegram.org/bot{TOKEN}/{method}", json=kw)).json()
+        j = (await c.post(f"https://api.telegram.org/bot{TOKEN}/{method}", json=kw)).json()
+    if not j.get("ok"): print("TG FAIL", method, j.get("description"))
+    return j
 
 @asynccontextmanager
 async def life(app):
@@ -127,7 +129,13 @@ async def hook(s: str, req: Request):
         j = await req.json()
         if j.get("callback_query"): await on_cb(j["callback_query"])
         else: await on_msg(j.get("message"))
-    except Exception as e: print("ERR", e)
+    except Exception as e:
+        traceback.print_exc()
+        try:
+            q, m = j.get("callback_query"), j.get("message") or {}
+            if q: await tg("answerCallbackQuery", callback_query_id=q["id"], text="⚠️ Ошибка бота: " + str(e)[:150], show_alert=True)
+            elif (m.get("text") or "").lower().startswith("!репорт"): await tg("sendMessage", chat_id=m["chat"]["id"], text="⚠️ Ошибка бота: " + str(e)[:150])
+        except Exception: pass
     return {}
 
 async def on_cb(q):
