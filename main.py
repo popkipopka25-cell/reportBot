@@ -36,7 +36,7 @@ async def tg(method, **kw):
 @asynccontextmanager
 async def life(app):
     global db
-    db = await asyncpg.create_pool(E["DATABASE_URL"])
+    db = await asyncpg.create_pool(E["DATABASE_URL"], statement_cache_size=0, max_size=5)
     await db.execute(SCHEMA)
     global BOT_USER
     BOT_USER = (await tg("getMe")).get("result", {}).get("username", "")
