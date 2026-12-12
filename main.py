@@ -46,6 +46,12 @@ async def life(app):
 app = FastAPI(lifespan=life)
 app.add_middleware(SessionMiddleware, secret_key=E["SECRET_KEY"], same_site="strict", https_only=True)
 
+@app.exception_handler(Exception)
+async def err(req: Request, e: Exception):
+    traceback.print_exc()
+    msg = f"{type(e).__name__}: {str(e)[:200]}" if req.scope.get("session", {}).get("owner") else "Ошибка сервера"
+    return page(f"<div class=p><div class=g><h1>⚠️ Ошибка</h1><p>{h(msg)}</p><a href=/panel>← Назад</a></div></div>")
+
 # ---------------- Общие ----------------
 def owner_tok(): return hashlib.sha256((E["SECRET_KEY"] + "own").encode()).hexdigest()[:24]
 def bot_link(tok): return f"https://t.me/{BOT_USER}?start={tok}"
@@ -229,8 +235,11 @@ CSS = """<meta name=viewport content="width=device-width,initial-scale=1"><style
 a{color:#ff9cc4;text-decoration:none}#s{position:fixed;inset:0;pointer-events:none;z-index:0}
 .p{position:relative;z-index:1;max-width:820px;margin:auto;padding:18px}h1,h2,h3{font-weight:700}h1{margin:6px 0 14px;font-size:26px}
 .g{background:rgba(255,255,255,.07);border:1px solid rgba(255,170,205,.22);border-radius:18px;padding:14px 16px;margin:10px 0;backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);box-shadow:0 6px 24px rgba(0,0,0,.25)}
-nav{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}nav a{padding:9px 16px;border-radius:999px;background:rgba(255,255,255,.07);border:1px solid rgba(255,170,205,.2);color:#fbe9f1}
-nav a.on{background:linear-gradient(135deg,#ff7eb3,#c64b8c);border-color:transparent;font-weight:600}
+nav{position:sticky;top:8px;z-index:5;display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:4px;padding:6px;margin-bottom:14px;background:rgba(30,10,32,.72);border:1px solid rgba(255,170,205,.25);border-radius:22px;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);box-shadow:0 8px 28px rgba(0,0,0,.35)}
+nav a{position:relative;display:flex;flex-direction:column;align-items:center;gap:2px;padding:8px 2px;border-radius:16px;color:#d9b3c6;font-size:11.5px;transition:.2s}
+nav a i{font-style:normal;font-size:20px;line-height:1}
+nav a.on{background:linear-gradient(135deg,#ff7eb3,#c64b8c);color:#fff;font-weight:600;box-shadow:0 4px 14px rgba(255,126,179,.45)}
+nav a b{position:absolute;top:1px;right:6px;min-width:17px;height:17px;border-radius:9px;background:#e5484d;color:#fff;font-size:10px;display:grid;place-items:center;padding:0 4px}
 a.row{display:flex;gap:12px;align-items:center;color:#fbe9f1;transition:.2s}a.row:hover{transform:translateY(-2px);border-color:#ff9cc4}
 .av{flex:0 0 42px;height:42px;border-radius:50%;background:linear-gradient(135deg,#ff7eb3,#c64b8c);display:grid;place-items:center;font-weight:700}
 .tag{display:inline-block;padding:2px 10px;border-radius:999px;background:rgba(255,126,179,.2);color:#ffb6d3;font-size:13px}small,.m{color:#c9a2b6}
@@ -245,10 +254,15 @@ const P=Array.from({length:34},()=>({x:Math.random()*W,y:Math.random()*H,s:5+Mat
 x.save();x.translate(p.x,p.y);x.rotate(p.r);x.fillStyle='rgba(255,'+(150+p.s*4|0)+',200,.8)';x.beginPath();x.ellipse(0,0,p.s,p.s*.55,0,0,7);x.fill();x.restore()}requestAnimationFrame(f)})();</script>"""
 def page(b): return HTMLResponse("<!doctype html><meta charset=utf-8>" + CSS + b + JS)
 def nav(role, cur, n=0):
-    t = [("new", f"🌸 Новые{f' ({n})' if n else ''}", "/panel"), ("done", "✅ Решённые", "/panel?t=done")]
-    t.append(("pun", "🚫 Наказания", "/punish"))
-    if role == "owner": t.append(("adm", "👑 Админы", "/owner"))
-    return "<nav>" + "".join(f"<a class='{'on' if k == cur else ''}' href='{u}'>{l}</a>" for k, l, u in t) + "<a href=/logout>Выйти</a></nav>"
+    t = [("new", "🌸", "Новые", "/panel"), ("done", "✅", "Решённые", "/panel?t=done"), ("pun", "🚫", "Наказания", "/punish")]
+    if role == "owner": t.append(("adm", "👑", "Админы", "/owner"))
+    t.append(("out", "🚪", "Выйти", "/logout"))
+    out = ""
+    for k, e, l, u in t:
+        badge = "<b>%d</b>" % n if (k == "new" and n) else ""
+        out += "<a class='%s' href='%s'><i>%s</i>%s%s</a>" % ("on" if k == cur else "", u, e, l, badge)
+    return "<nav>" + out + "</nav>"
+
 def login_form(action, title):
     return page(f"<div class=p><div class=g><h1>🌸 {h(title)}</h1><form method=post action='{action}'><input type=password name=pw placeholder=Пароль autofocus><button>Войти</button></form></div></div>")
 
@@ -310,14 +324,16 @@ async def panel(req: Request, t: str = "new"):
     role, aid = me(req)
     if not role: return RedirectResponse("/owner", 303)
     st = "done" if t == "done" else "new"
-    f = "" if role == "owner" else "and (admin_id is null or admin_id=$2)"
-    args = [] if role == "owner" else [aid]
-    q = lambda s: f"select * from reports where status={s} {f.replace('$2', '$1')} order by id desc limit 100"
-    rows = await db.fetch(q("$%d" % (len(args) + 1)).replace("$%d" % (len(args) + 1), "'" + st + "'"), *args)
-    n = await db.fetchval(f"select count(*) from reports where status='new' {f.replace('$2', '$1')}", *args)
-    items = "".join(f"<a class='g row' href=/r/{r['id']}><div class=av>{h((r['target_name'] or '?')[:1].upper())}</div><div><b>{h(r['target_name'])}</b> <span class=tag>{h(r['reason'])}</span>"
-                    f"<br><small>от {h(r['reporter'])} · {r['created']:%d.%m %H:%M}{' · ' + h(r['result']) if r['result'] else ''}</small></div></a>" for r in rows)
-    return page(f"<div class=p>{nav(role, st, n)}<h1>{'🌸 Новые репорты' if st == 'new' else '✅ Решённые'}</h1>{items or '<div class=g>Пока пусто 🌸</div>'}</div>")
+    rows = await db.fetch("select * from reports where status=$1 and ($2::int is null or admin_id is null or admin_id=$2) order by id desc limit 100", st, aid)
+    n = await db.fetchval("select count(*) from reports where status='new' and ($1::int is null or admin_id is null or admin_id=$1)", aid)
+    items = ""
+    for r in rows:
+        who = (r["target_name"] or "?")[:1].upper()
+        extra = " · " + h(r["result"]) if r["result"] else ""
+        items += (f"<a class='g row' href=/r/{r['id']}><div class=av>{h(who)}</div><div><b>{h(r['target_name'])}</b> <span class=tag>{h(r['reason'])}</span>"
+                  f"<br><small>от {h(r['reporter'])} · {r['created']:%d.%m %H:%M}{extra}</small></div></a>")
+    title = "🌸 Новые репорты" if st == "new" else "✅ Решённые"
+    return page(f"<div class=p>{nav(role, st, n)}<h1>{title}</h1>{items or '<div class=g>Пока пусто 🌸</div>'}</div>")
 
 @app.get("/r/{rid}")
 async def view(req: Request, rid: int):
