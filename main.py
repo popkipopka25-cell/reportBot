@@ -17,6 +17,8 @@ create table if not exists reports(id serial primary key, target_id bigint, targ
  msg_text text, reason text, reporter text, admin_id int, status text default 'new', result text,
  handled_by text, created timestamptz default now());
 alter table admins add column if not exists tg_id bigint;
+alter table reports add column if not exists msg_link text;
+alter table reports add column if not exists media text;
 create table if not exists meta(k text primary key, v text);
 create table if not exists punish(id serial primary key, user_id bigint, name text, kind text, reason text, moder text, until timestamptz, active bool default true, created timestamptz default now());
 create table if not exists warns(id serial primary key, user_id bigint, reason text, expires timestamptz);
@@ -56,10 +58,10 @@ async def who_tg(uid):
     if o and int(o) == uid: return "владелец"
     return await db.fetchval("select nick from admins where tg_id=$1", uid)
 
-def card(r): return f"🌸 Репорт #{r['id']}\n👤 {r['target_name']}\n📌 {r['reason']}\n💬 {(r['msg_text'] or '')[:300]}\nот {r['reporter']}"
-def kb(i):
+def card(r): return f"🌸 Репорт #{r['id']}\n👤 {r['target_name']}\n📌 {r['reason']}\n💬 {(r['msg_text'] or '')[:300]}{' [' + r['media'] + ']' if r['media'] else ''}\nот {r['reporter']}{chr(10) + '🔗 ' + r['msg_link'] if r['msg_link'] else ''}"
+def kb(i, link=None):
     b = lambda t, k, n: {"text": t, "callback_data": f"{k}:{i}:{n}"}
-    return {"inline_keyboard": [[b("🔇 Мут 1ч", "m", 60), b("🔇 Мут 1д", "m", 1440)], [b("⚠️ Варн 7д", "w", 7), b("⛔ Бан", "b", 0)], [b("✖ Отклонить", "d", 0)]]}
+    return {"inline_keyboard": [[b("🔇 Мут 1ч", "m", 60), b("🔇 Мут 1д", "m", 1440)], [b("⚠️ Варн 7д", "w", 7), b("⛔ Бан", "b", 0)], [b("✖ Отклонить", "d", 0)]] + ([[{"text": "🔗 Открыть сообщение", "url": link}]] if link else [])}
 
 async def notify(rid):
     r = await db.fetchrow("select * from reports where id=$1", rid)
@@ -67,7 +69,9 @@ async def notify(rid):
     o = await db.fetchval("select v from meta where k='owner_tg'")
     if o: ids.add(int(o))
     for x in await db.fetch("select tg_id from admins where tg_id is not null and ($1::int is null or id=$1)", r["admin_id"]): ids.add(x["tg_id"])
-    for i in ids: await tg("sendMessage", chat_id=i, text=card(r), reply_markup=kb(rid))
+    for i in ids:
+        if r["msg_id"]: await tg("copyMessage", chat_id=i, from_chat_id=CHAT, message_id=r["msg_id"])
+        await tg("sendMessage", chat_id=i, text=card(r), reply_markup=kb(rid, r["msg_link"]))
 
 FULL = {k: True for k in ("can_send_messages", "can_send_audios", "can_send_documents", "can_send_photos", "can_send_videos", "can_send_video_notes", "can_send_voice_notes", "can_send_polls", "can_send_other_messages", "can_add_web_page_previews", "can_invite_users")}
 NAMES = {"mute": "мут", "warn": "варн", "ban": "бан"}
@@ -157,7 +161,7 @@ async def on_cmd(m):
     if cmd == "/reports" and role:
         aid = await db.fetchval("select id from admins where tg_id=$1", uid)
         rows = await db.fetch("select * from reports where status='new' and ($1::int is null or admin_id is null or admin_id=$1) order by id desc limit 10", aid)
-        for r in rows: await tg("sendMessage", chat_id=cid, text=card(r), reply_markup=kb(r["id"]))
+        for r in rows: await tg("sendMessage", chat_id=cid, text=card(r), reply_markup=kb(r["id"], r["msg_link"]))
         if not rows: await say("Новых репортов нет 🌸")
     elif cmd == "/punish" and role:
         rows = await db.fetch(ACTIVE)
@@ -202,9 +206,12 @@ async def on_msg(m):
         else: name = fo.get("sender_user_name", "скрыт")
     else:
         tid, name, mid = r["from"]["id"], r["from"].get("username") or r["from"].get("first_name"), r["message_id"]
-    txt = (r.get("text") or r.get("caption") or "[медиа]")[:500]
-    rid = await db.fetchval("insert into reports(target_id,target_name,msg_id,msg_text,reason,reporter,admin_id) values($1,$2,$3,$4,$5,$6,$7) returning id",
-                            tid, name, mid, txt, body[:300], u.get("username") or u.get("first_name"), adm)
+    media = next((k for k in ("photo", "video", "animation", "document", "sticker", "voice", "audio", "video_note") if k in r), None)
+    txt = (r.get("text") or r.get("caption") or "")[:3500] or "[без текста]"
+    link = None
+    if mid: link = f"https://t.me/{c['username']}/{mid}" if c.get("username") else (f"https://t.me/c/{str(CHAT)[4:]}/{mid}" if str(CHAT).startswith("-100") else None)
+    rid = await db.fetchval("insert into reports(target_id,target_name,msg_id,msg_text,reason,reporter,admin_id,msg_link,media) values($1,$2,$3,$4,$5,$6,$7,$8,$9) returning id",
+                            tid, name, mid, txt, body[:300], u.get("username") or u.get("first_name"), adm, link, media)
     await say("✅ Репорт отправлен администраторам")
     await notify(rid)
 
@@ -316,7 +323,8 @@ async def view(req: Request, rid: int):
     done = f"<p class=tag>Решение: {h(r['result'])} ({h(r['handled_by'])})</p>" if r["status"] != "new" else ""
     return page(f"""<div class=w><div class=l><a href=/panel>← Назад</a><h1>🌸 Репорт #{r['id']}</h1>
 <div class=g><b>{h(r['target_name'])}</b> <span class=tag>{h(r['reason'])}</span><br><small>Пожаловался: {h(r['reporter'])} · {r['created']:%d.%m %H:%M}</small></div>
-<div class=q>{h(r['msg_text'])}</div>{done}</div>
+<div class=q>{h(r['msg_text'])}{' <span class=tag>' + h(r['media']) + '</span>' if r['media'] else ''}</div>
+{'<a class=g href=' + chr(34) + h(r['msg_link']) + chr(34) + ' target=_blank style=display:block>🔗 Открыть сообщение в Telegram</a>' if r['msg_link'] else ''}{done}</div>
 <form class=rt method=post action=/r/{rid}/act><h3>Действие</h3>{nouid}
 <b>🔇 Мут</b><select name=mmins {dis}>{opt(mins, 60)}</select><button name=action value=mute {dis}>Выдать мут</button><br><br>
 <b>⚠️ Варн</b><select name=wdays {dis}>{opt(days, 7)}</select><button name=action value=warn {dis}>Выдать варн</button><br><br>
