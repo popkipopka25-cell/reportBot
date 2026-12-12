@@ -18,6 +18,7 @@ create table if not exists reports(id serial primary key, target_id bigint, targ
  handled_by text, created timestamptz default now());
 alter table admins add column if not exists tg_id bigint;
 create table if not exists meta(k text primary key, v text);
+create table if not exists punish(id serial primary key, user_id bigint, name text, kind text, reason text, moder text, until timestamptz, active bool default true, created timestamptz default now());
 create table if not exists warns(id serial primary key, user_id bigint, reason text, expires timestamptz);
 """
 
@@ -68,6 +69,25 @@ async def notify(rid):
     for x in await db.fetch("select tg_id from admins where tg_id is not null and ($1::int is null or id=$1)", r["admin_id"]): ids.add(x["tg_id"])
     for i in ids: await tg("sendMessage", chat_id=i, text=card(r), reply_markup=kb(rid))
 
+FULL = {k: True for k in ("can_send_messages", "can_send_audios", "can_send_documents", "can_send_photos", "can_send_videos", "can_send_video_notes", "can_send_voice_notes", "can_send_polls", "can_send_other_messages", "can_add_web_page_previews", "can_invite_users")}
+NAMES = {"mute": "мут", "warn": "варн", "ban": "бан"}
+ICON = {"mute": "🔇", "warn": "⚠️", "ban": "⛔"}
+ACTIVE = "select * from punish where active and (until is null or until>now()) order by id desc limit 100"
+def ptext(p): return f"{ICON[p['kind']]} {NAMES[p['kind']].capitalize()} — {p['name']}\n📌 {p['reason']}\n⏳ {('до ' + format(p['until'], '%d.%m %H:%M')) if p['until'] else 'бессрочно'} · выдал: {p['moder']}"
+
+async def add_pun(uid, nm, kind, why, who, secs=None):
+    await db.execute("insert into punish(user_id,name,kind,reason,moder,until) values($1,$2,$3,$4,$5,case when $6::float8 is null then null else now()+make_interval(secs=>$6::float8) end)",
+                     uid, nm, kind, why, who, None if secs is None else float(secs))
+
+async def revoke(pid):
+    p = await db.fetchrow("select * from punish where id=$1 and active", pid)
+    if not p: return None
+    if p["kind"] == "mute": await tg("restrictChatMember", chat_id=CHAT, user_id=p["user_id"], permissions=FULL)
+    elif p["kind"] == "ban": await tg("unbanChatMember", chat_id=CHAT, user_id=p["user_id"], only_if_banned=True)
+    await db.execute("update punish set active=false where id=$1", pid)
+    await tg("sendMessage", chat_id=CHAT, text=f"✅ С {p['name']} снят {NAMES[p['kind']]}")
+    return p
+
 async def do_action(r, action, mins, days, delmsg, who):
     uid, nm, why = r["target_id"], r["target_name"], r["reason"]
     if action != "dismiss" and not uid: return None
@@ -75,14 +95,21 @@ async def do_action(r, action, mins, days, delmsg, who):
     msg = None
     if action == "mute":
         await tg("restrictChatMember", chat_id=CHAT, user_id=uid, permissions={"can_send_messages": False}, until_date=int(time.time()) + mins * 60)
+        await add_pun(uid, nm, "mute", why, who, mins * 60)
         res, msg = f"мут {mins} мин", f"🔇 {nm} получает мут на {mins} мин. Причина: {why}"
     elif action == "ban":
         await tg("banChatMember", chat_id=CHAT, user_id=uid)
+        await add_pun(uid, nm, "ban", why, who)
         res, msg = "бан", f"⛔ {nm} забанен. Причина: {why}"
     elif action == "warn":
-        await db.execute("insert into warns(user_id,reason,expires) values($1,$2,now()+make_interval(days=>$3))", uid, why, days)
-        n = await db.fetchval("select count(*) from warns where user_id=$1 and expires>now()", uid)
-        res, msg = f"варн {days} дн ({n}/3)", f"⚠️ {nm} получает варн на {days} дн ({n}/3). Причина: {why}" + ("\n❗ 3 варна — админам стоит решить вопрос о бане." if n >= 3 else "")
+        await add_pun(uid, nm, "warn", why, who, days * 86400)
+        n = await db.fetchval("select count(*) from punish where user_id=$1 and kind='warn' and active and until>now()", uid)
+        res, msg = f"варн {days} дн ({n}/5)", f"⚠️ {nm} получает варн на {days} дн ({n}/5). Причина: {why}"
+        if n >= 5:
+            await tg("banChatMember", chat_id=CHAT, user_id=uid)
+            await db.execute("update punish set active=false where user_id=$1 and kind='warn'", uid)
+            await add_pun(uid, nm, "ban", "5 варнов (авто)", "бот")
+            res += " → авто-бан"; msg += f"\n⛔ {nm} набрал 5 варнов — автоматический бан."
     else: res = "отклонён"
     await db.execute("update reports set status='done', result=$2, handled_by=$3 where id=$1", r["id"], res, who)
     if msg: await tg("sendMessage", chat_id=CHAT, text=msg)
@@ -104,6 +131,11 @@ async def on_cb(q):
     ans = lambda t: tg("answerCallbackQuery", callback_query_id=q["id"], text=t, show_alert=True)
     if not who: return await ans("Нет доступа")
     k, rid, n = q["data"].split(":")
+    if k == "u":
+        p = await revoke(int(rid))
+        if not p: return await ans("Уже снято")
+        await tg("editMessageText", chat_id=q["message"]["chat"]["id"], message_id=q["message"]["message_id"], text=f"✅ Снят {NAMES[p['kind']]} с {p['name']} — {who}")
+        return await ans("Готово")
     r = await db.fetchrow("select * from reports where id=$1", int(rid))
     if not r or r["status"] != "new": return await ans("Уже обработан")
     res = await do_action(r, {"m": "mute", "w": "warn", "b": "ban", "d": "dismiss"}[k], int(n), int(n), True, who)
@@ -118,7 +150,7 @@ async def on_cmd(m):
     if cmd == "/start" and arg:
         if arg[0] == owner_tok():
             await db.execute("insert into meta values('owner_tg',$1) on conflict(k) do update set v=$1", str(uid))
-            return await say("👑 Ты привязан как владелец. Репорты будут приходить сюда с кнопками.\n\n/addadmin ник пароль — добавить админа\n/deladmin ник — удалить\n/reports — новые репорты")
+            return await say("👑 Ты привязан как владелец. Репорты будут приходить сюда с кнопками.\n\n/addadmin ник пароль — добавить админа\n/deladmin ник — удалить\n/reports — новые репорты\n/punish — наказания (снять мут/варн/бан)")
         a = await db.fetchval("update admins set tg_id=$1 where token=$2 returning nick", uid, arg[0])
         return await say(f"🌸 {a}, ты привязан как админ. Репорты будут приходить сюда." if a else "Ссылка недействительна")
     role = await who_tg(uid)
@@ -127,6 +159,10 @@ async def on_cmd(m):
         rows = await db.fetch("select * from reports where status='new' and ($1::int is null or admin_id is null or admin_id=$1) order by id desc limit 10", aid)
         for r in rows: await tg("sendMessage", chat_id=cid, text=card(r), reply_markup=kb(r["id"]))
         if not rows: await say("Новых репортов нет 🌸")
+    elif cmd == "/punish" and role:
+        rows = await db.fetch(ACTIVE)
+        for p in rows[:15]: await tg("sendMessage", chat_id=cid, text=ptext(p), reply_markup={"inline_keyboard": [[{"text": "↩️ Снять", "callback_data": f"u:{p['id']}:0"}]]})
+        if not rows: await say("Активных наказаний нет 🌸")
     elif cmd == "/addadmin" and role == "владелец":
         await tg("deleteMessage", chat_id=cid, message_id=m["message_id"])
         if len(arg) < 2: return await say("Формат: /addadmin ник пароль")
@@ -195,6 +231,7 @@ x.save();x.translate(p.x,p.y);x.rotate(p.r);x.fillStyle='rgba(255,'+(150+p.s*4|0
 def page(b): return HTMLResponse("<!doctype html><meta charset=utf-8>" + CSS + b + JS)
 def nav(role, cur, n=0):
     t = [("new", f"🌸 Новые{f' ({n})' if n else ''}", "/panel"), ("done", "✅ Решённые", "/panel?t=done")]
+    t.append(("pun", "🚫 Наказания", "/punish"))
     if role == "owner": t.append(("adm", "👑 Админы", "/owner"))
     return "<nav>" + "".join(f"<a class='{'on' if k == cur else ''}' href='{u}'>{l}</a>" for k, l, u in t) + "<a href=/logout>Выйти</a></nav>"
 def login_form(action, title):
@@ -295,3 +332,19 @@ async def act(req: Request, rid: int, action: str = Form(), mmins: int = Form(60
     who = "владелец" if role == "owner" else await db.fetchval("select nick from admins where id=$1", aid)
     if await do_action(r, action, mmins, wdays, bool(delmsg), who) is None: return RedirectResponse(f"/r/{rid}", 303)
     return RedirectResponse("/panel", 303)
+
+@app.get("/punish")
+async def punish(req: Request):
+    role, aid = me(req)
+    if not role: return RedirectResponse("/owner", 303)
+    n = await db.fetchval("select count(*) from reports where status='new'")
+    rows = await db.fetch(ACTIVE)
+    items = "".join(f"<div class=g><b>{ICON[p['kind']]} {h(p['name'])}</b> <span class=tag>{NAMES[p['kind']]}</span><br><small>{h(p['reason'])}<br>"
+                    f"{'до ' + format(p['until'], '%d.%m %H:%M') if p['until'] else 'бессрочно'} · выдал: {h(p['moder'])}</small>"
+                    f"<form method=post action=/punish/{p['id']}/revoke><button class=d>↩️ Снять {NAMES[p['kind']]}</button></form></div>" for p in rows)
+    return page(f"<div class=p>{nav(role, 'pun', n)}<h1>🚫 Активные наказания</h1>{items or '<div class=g>Нет активных наказаний 🌸</div>'}</div>")
+
+@app.post("/punish/{pid}/revoke")
+async def punish_revoke(req: Request, pid: int):
+    if me(req)[0]: await revoke(pid)
+    return RedirectResponse("/punish", 303)
